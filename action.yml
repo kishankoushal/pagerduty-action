@@ -1,0 +1,121 @@
+name: 'PagerDuty Alert'
+description: 'Send PagerDuty alerts for GitHub Actions workflow status changes'
+author: 'kishankoushal'
+
+branding:
+  icon: 'alert-circle'
+  color: 'green'
+
+inputs:
+  pagerduty_routing_key:
+    description: 'PagerDuty Events API v2 routing key (integration key)'
+    required: true
+  run_url:
+    description: 'URL of the GitHub workflow run (used as dedup_key)'
+    required: true
+  job_status:
+    description: 'Status of the job (success/failure)'
+    required: true
+  workflow_name:
+    description: 'Name of the workflow that triggered the alert'
+    required: true
+  custom_summary:
+    description: 'Custom summary for the alert (optional)'
+    required: false
+    default: ''
+  severity:
+    description: 'Alert severity for failures (critical/error/warning/info)'
+    required: false
+    default: 'warning'
+
+outputs:
+  status:
+    description: 'Status of the PagerDuty API response'
+    value: ${{ steps.pagerduty.outputs.status }}
+  message:
+    description: 'Message from PagerDuty API'
+    value: ${{ steps.pagerduty.outputs.message }}
+  dedup_key:
+    description: 'Deduplication key used for the alert'
+    value: ${{ steps.pagerduty.outputs.dedup_key }}
+  incident_key:
+    description: 'Incident key returned by PagerDuty API'
+    value: ${{ steps.pagerduty.outputs.incident_key }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Send PagerDuty Alert
+      id: pagerduty
+      shell: bash
+      env:
+        PAGERDUTY_ROUTING_KEY: ${{ inputs.pagerduty_routing_key }}
+        RUN_URL: ${{ inputs.run_url }}
+        JOB_STATUS: ${{ inputs.job_status }}
+        WORKFLOW_NAME: ${{ inputs.workflow_name }}
+        CUSTOM_SUMMARY: ${{ inputs.custom_summary }}
+        SEVERITY_INPUT: ${{ inputs.severity }}
+      run: |
+        # Use the run URL as the dedup_key
+        DEDUP_KEY="${RUN_URL}"
+        
+        # Validate severity input
+        if [[ ! "${SEVERITY_INPUT}" =~ ^(critical|error|warning|info)$ ]]; then
+          echo "::warning::Invalid severity '${SEVERITY_INPUT}', defaulting to 'warning'"
+          SEVERITY_INPUT="warning"
+        fi
+        
+        # Set event action based on job status
+        if [[ "${JOB_STATUS}" == "success" ]]; then
+          EVENT_ACTION="resolve"
+          SEVERITY="info"
+          echo "Resolving PagerDuty alert for ${WORKFLOW_NAME}"
+        else
+          EVENT_ACTION="trigger"
+          SEVERITY="${SEVERITY_INPUT}"
+          echo "Triggering PagerDuty alert for ${WORKFLOW_NAME}"
+        fi
+        
+        # Prepare alert summary
+        if [[ -n "${CUSTOM_SUMMARY}" ]]; then
+          SUMMARY="${CUSTOM_SUMMARY}"
+        else
+          SUMMARY="GitHub Action Alert: ${WORKFLOW_NAME} ${JOB_STATUS}"
+        fi
+        
+        # Send alert
+        RESPONSE=$(curl -s -X POST "https://events.pagerduty.com/v2/enqueue" \
+          -H "Content-Type: application/json" \
+          -d '{
+                "routing_key": "'"${PAGERDUTY_ROUTING_KEY}"'",
+                "event_action": "'"${EVENT_ACTION}"'",
+                "dedup_key": "'"${DEDUP_KEY}"'",
+                "payload": {
+                  "summary": "'"${SUMMARY}"'",
+                  "severity": "'"${SEVERITY}"'",
+                  "source": "github-actions",
+                  "custom_details": {
+                    "job_status": "'"${JOB_STATUS}"'",
+                    "workflow_name": "'"${WORKFLOW_NAME}"'",
+                    "run_url": "'"${RUN_URL}"'"
+                  }
+                }
+              }')
+        
+        echo "PagerDuty Response: ${RESPONSE}"
+        
+        # Parse response
+        STATUS=$(echo "${RESPONSE}" | jq -r '.status // "error"')
+        MESSAGE=$(echo "${RESPONSE}" | jq -r '.message // "Unknown error"')
+        INCIDENT_KEY=$(echo "${RESPONSE}" | jq -r '.dedup_key // ""')
+        
+        # Set outputs
+        echo "status=${STATUS}" >> $GITHUB_OUTPUT
+        echo "message=${MESSAGE}" >> $GITHUB_OUTPUT
+        echo "dedup_key=${DEDUP_KEY}" >> $GITHUB_OUTPUT
+        echo "incident_key=${INCIDENT_KEY}" >> $GITHUB_OUTPUT
+        
+        # Exit with error if request failed
+        if [[ "${STATUS}" != "success" ]]; then
+          echo "::warning::PagerDuty API returned: ${MESSAGE}"
+        fi
